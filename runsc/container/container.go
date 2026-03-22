@@ -1851,8 +1851,25 @@ func (c *Container) populateStats(event *boot.EventOut) {
 	// cgroupsUsage of 16 seconds each will overflow), so use floats.
 	total := float64(containerUsage) * (float64(cgroupsUsage) / float64(allContainersUsage))
 	log.Debugf("Usage, container: %d, cgroups: %d, all: %d, total: %.0f", containerUsage, cgroupsUsage, allContainersUsage, total)
-	event.Event.Data.CPU.Usage.Total = uint64(total)
+	totalUint := uint64(total)
 
+	// Enforce monotonicity. The scaling above can produce values that
+	// decrease between calls because the sentry and cgroup stats are read
+	// at different times, and the ratio cgroupsUsage/allContainersUsage
+	// can shift when containers start or stop. CPU usage counters should
+	// never decrease, so clamp to the last reported value.
+	//
+	// We persist the last value to a file because each `runsc events`
+	// invocation loads a fresh Container struct.
+	cpuFile := buildPath(c.Saver.RootDir, c.Saver.ID, "cpuusage")
+	if data, err := os.ReadFile(cpuFile); err == nil {
+		if lastCPU, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64); err == nil && totalUint < lastCPU {
+			log.Debugf("CPU usage decreased from %d to %d, clamping", lastCPU, totalUint)
+			totalUint = lastCPU
+		}
+	}
+	os.WriteFile(cpuFile, []byte(strconv.FormatUint(totalUint, 10)), 0644)
+	event.Event.Data.CPU.Usage.Total = totalUint
 }
 
 func (c *Container) createParentCgroup(parentPath string, conf *config.Config) (cgroup.Cgroup, error) {
